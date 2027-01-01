@@ -85,6 +85,7 @@ _DIAGNOSTIC_LIMIT = 4096
 _DIAGNOSTIC_SESSION_LIMIT = 8
 _DIAGNOSTIC_SNAPSHOT_BUDGET_S = 2.0
 _STATUS_PUBLICATION_LIMIT = 40
+_STATUS_PUBLICATION_LOOKBACK_S = 30.0
 _STATUS_LOG_TAIL_BYTES = 256 * 1024
 _STATUS_PUBLICATION = re.compile(
     r"(?P<stamp>\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3})\s+"
@@ -93,6 +94,26 @@ _STATUS_PUBLICATION = re.compile(
     r"replay=(?P<replay>True|False) raw=(?P<raw>\S+) "
     r"statusUpdatedAt=(?P<statusUpdatedAt>None|\d{1,19}) "
     r"updatedAt=(?P<updatedAt>None|\d{1,19})(?:[ \t].*)?$"
+)
+_CODEX_STEP_LIMIT = 40
+# Every captured part is fixed text, an enum or a turn id; the rest of the line is dropped.
+_CODEX_STEP = re.compile(
+    r"(?P<stamp>\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3})\s+[^|\r\n]*\| (?:"
+    r"(?P<step>native_input_execution_(?:started|finished)"
+    r"|codex_native_delivery_(?:attempt|finished)"
+    r"|post_session_events: starting background turn"
+    r"|Codex native turn injection failed"
+    r"|Codex native (?:started|steered active) turn"
+    r"|Codex native (?:turn start|steer) acknowledged after the active turn changed"
+    r"|Codex native reconciled completed stale turn"
+    r"|Codex native stale steer raced with a newer turn"
+    r"|Codex forwarder observed retryable turn error"
+    r"|Codex forwarder ignored stale terminal turn event"
+    r"|Codex forwarder observed completed item"
+    r"|Codex forwarder publishing turn status)\b"
+    r"(?:[:;] (?:source=turn/(?:started|completed) |method=turn/completed |steering )?"
+    r"turn_id=(?P<turn>[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\b)?"
+    r"(?: (?P<outcome>status=(?:running|idle|failed)|item_type=(?:userMessage|agentMessage))\b)?)"
 )
 _DIAGNOSTIC_ID = re.compile(
     r"(?:(?:conv_)?[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\Z"
@@ -456,7 +477,7 @@ class Lab:
     def status_publications(
         self, session_id: str, observations: list[Observation], failed_at: float
     ) -> list[dict[str, Any]]:
-        """Project publications from the last completion before a failed check."""
+        """Project publications around the last completion before a failed check."""
         if not observations or not _DIAGNOSTIC_ID.fullmatch(session_id):
             return []
         start = min(obs.wall for obs in observations)
@@ -471,7 +492,9 @@ class Lab:
             and start <= hook.get("recorded_at", -1) <= before
         ]
         idles = [obs.wall for obs in observations if obs.status == "idle" and obs.wall <= before]
-        start = max(stops, default=max(idles, default=start))
+        completion = max(stops, default=max(idles, default=start))
+        # Reconnect can deliver statuses that were published before the turn completed.
+        start = max(start, completion - _STATUS_PUBLICATION_LOOKBACK_S)
         paths = sorted((self.root / "data" / "logs" / "runner").glob("runner-*.log"))[-16:]
         paths.append(self.root / "logs" / "runner-process.log")
         publications: list[dict[str, Any]] = []
@@ -509,6 +532,17 @@ class Lab:
                 except (ValueError, OverflowError, OSError):
                     continue
         return sorted(publications, key=lambda row: row["wall"])[-_STATUS_PUBLICATION_LIMIT:]
+
+    def codex_steps(self) -> list[str]:
+        """The latest steps Codex input went through, never the original log lines."""
+        steps = []
+        for path in sorted((self.root / "data" / "logs" / "runner").glob("runner-*.log"))[-16:]:
+            for line in _status_log_tail(path, self.root):
+                if match := _CODEX_STEP.search(line):
+                    steps.append(
+                        " ".join(filter(None, match.group("stamp", "step", "turn", "outcome")))
+                    )
+        return steps[-_CODEX_STEP_LIMIT:]
 
     def write_diagnostics(self, destination: Path) -> None:
         """Retain a safe failure projection, never raw lab files.
@@ -1027,17 +1061,30 @@ class Lab:
 
     def _start_model(self) -> None:
         env = self._base_env()
-        # The lab's proxies have bound their listeners before this release.
-        self._model_port_reservation.close()
-        self._spawn(
-            "model",
-            [sys.executable, "-m", "tests.e2e.resilience.lab.model_server", str(self._model_port)],
-            env,
-        )
+        try:
+            model = self._spawn(
+                "model",
+                [
+                    sys.executable,
+                    "-m",
+                    "tests.e2e.resilience.lab.model_server",
+                    str(self._model_port),
+                ],
+                env,
+                listener=self._model_port_reservation,
+            )
+        finally:
+            self._model_port_reservation.close()
         self.model = MockModel(self._model_url)
         probe = self._client(self._model_url, timeout=2.0)
+
+        def _healthy() -> bool | None:
+            if not model.running:
+                raise RuntimeError(f"mock model server exited:\n{model.log_tail()}")
+            return True if _ok(probe, "/stats") else None
+
         wait_for(
-            lambda: True if _ok(probe, "/stats") else None,
+            _healthy,
             timeout=30,
             what="the mock model server",
         )

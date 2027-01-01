@@ -2,7 +2,13 @@
 // shelf (pinned spaces) and the spaces each session shows in its side panel. The sidebar,
 // every session's side panel and the space pages share these caches.
 import { useCallback, useEffect } from "react";
-import { type QueryClient, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  type QueryClient,
+  useMutation,
+  useQueries,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { toast } from "sonner";
 
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -18,6 +24,7 @@ import {
   getSessionSpaces,
   getSpace,
   getSpaceContent,
+  getSpaceSession,
   getSpaceShelf,
   linkSpaceToSession,
   listSharedSpaces,
@@ -30,7 +37,12 @@ import {
   requestSpaceRailTab,
   useSpaceRailRequest,
 } from "@/lib/spaceRailTabs";
-import { onSessionSpacesChanged, spaceRailKey } from "@/spaces/host/spaceSession";
+import { dropSpaceFrames } from "@/spaces/host/spaceFrameCache";
+import {
+  onSessionSpacesChanged,
+  onSpaceShownForActions,
+  spaceRailKey,
+} from "@/spaces/host/spaceSession";
 
 export const SPACES_KEY = ["spaces"] as const;
 export const SPACE_LIST_KEY = [...SPACES_KEY, "list"] as const;
@@ -43,6 +55,11 @@ export function spaceKey(spaceId: string) {
 
 export function sessionSpacesKey(sessionId: string) {
   return [...SPACES_KEY, "session", sessionId] as const;
+}
+
+// Outside `SPACES_KEY`: refreshing the spaces must not read every pinned space's session again.
+export function spaceSessionKey(spaceId: string) {
+  return ["space-session", spaceId] as const;
 }
 
 // Its own prefix: the session's shown list is updated in place by prefix, which this list isn't.
@@ -118,9 +135,14 @@ export function useSharedSpaces(enabled = true) {
 
 /**
  * One space. An open one checks again on focus and every so often, so a change to the viewer's
- * access (or the space's deletion) reaches the view.
+ * access (or the space's deletion) reaches the view. With `withOrigin`, a cached copy that
+ * leaves out where the space was made from (a list's or a rename's answer) is read again; once
+ * the origin is known it is never read again for it, since a space's origin doesn't change.
  */
-export function useSpace(spaceId: string | null, { watch = false }: { watch?: boolean } = {}) {
+export function useSpace(
+  spaceId: string | null,
+  { watch = false, withOrigin = false }: { watch?: boolean; withOrigin?: boolean } = {},
+) {
   return useQuery({
     queryKey: spaceKey(spaceId ?? ""),
     queryFn: ({ signal }) => getSpace(spaceId!, signal),
@@ -128,6 +150,19 @@ export function useSpace(spaceId: string | null, { watch = false }: { watch?: bo
     retry: retrySpaceQuery,
     refetchOnWindowFocus: watch,
     refetchInterval: watch ? SPACE_POLL_MS : false,
+    // Only when asked: an explicit staleTime would replace the app's default for every reader.
+    ...(withOrigin && {
+      staleTime: (query: { state: { data?: Space } }) =>
+        query.state.data?.origin === undefined ? 0 : Infinity,
+    }),
+  });
+}
+
+/** The space, from the cache when it has it, else read from the server. */
+export function ensureSpace(queryClient: QueryClient, spaceId: string): Promise<Space> {
+  return queryClient.ensureQueryData({
+    queryKey: spaceKey(spaceId),
+    queryFn: ({ signal }) => getSpace(spaceId, signal),
   });
 }
 
@@ -139,6 +174,35 @@ export function useSpaceShelf() {
     queryFn: ({ signal }) => getSpaceShelf(signal),
     enabled,
     staleTime: 30_000,
+  });
+}
+
+// A space's session changes rarely, and this tab hears of the changes it makes itself.
+const SPACE_SESSION_STALE_MS = 5 * 60 * 1000;
+
+function spaceSessionQuery(spaceId: string, enabled: boolean) {
+  return {
+    queryKey: spaceSessionKey(spaceId),
+    queryFn: ({ signal }: { signal: AbortSignal }) => getSpaceSession(spaceId, signal),
+    enabled,
+    staleTime: SPACE_SESSION_STALE_MS,
+    retry: false,
+  };
+}
+
+/** The viewer's space session for `spaceId`: where its actions go. Null for none, or not known. */
+export function useSpaceSessionId(spaceId: string): string | null {
+  const enabled = useSpacesEnabled();
+  const { data } = useQuery(spaceSessionQuery(spaceId, enabled));
+  return data ?? null;
+}
+
+/** `useSpaceSessionId` for each of `spaceIds`, in order, sharing its cached answers. */
+export function useSpaceSessionIds(spaceIds: readonly string[]): (string | null)[] {
+  const enabled = useSpacesEnabled();
+  return useQueries({
+    queries: spaceIds.map((spaceId) => spaceSessionQuery(spaceId, enabled)),
+    combine: (results) => results.map((result) => result.data ?? null),
   });
 }
 
@@ -197,13 +261,40 @@ export function useLinkedSpacesSync(): void {
       }),
     [queryClient],
   );
+  // A space shown beside a session to take its actions may have that session as its own now.
+  useEffect(
+    () =>
+      onSpaceShownForActions((spaceId, sessionId) =>
+        refreshSpaceSession(queryClient, spaceId, sessionId),
+      ),
+    [queryClient],
+  );
+}
+
+/**
+ * Reads a space's session again after the space was shown beside `sessionId` to take its
+ * actions, unless that is the session already known. A lookup still on its way was asked before
+ * the show, so it is cancelled rather than left to land over the newer answer.
+ */
+function refreshSpaceSession(queryClient: QueryClient, spaceId: string, sessionId: string): void {
+  const queryKey = spaceSessionKey(spaceId);
+  const settled = queryClient.isFetching({ queryKey }) === 0;
+  if (settled && queryClient.getQueryData(queryKey) === sessionId) return;
+  void queryClient
+    .cancelQueries({ queryKey })
+    .then(() => queryClient.invalidateQueries({ queryKey }));
 }
 
 /** Replaces a space wherever it is cached, for example after a rename. */
 export function updateCachedSpace(queryClient: QueryClient, space: Space): void {
   const replace = (items: Space[] | undefined) =>
     items?.map((item) => (item.id === space.id ? { ...item, ...space } : item));
-  queryClient.setQueryData(spaceKey(space.id), space);
+  // A space's origin never changes, and a rename's answer leaves it out: keep the one known.
+  queryClient.setQueryData<Space>(spaceKey(space.id), (cached) =>
+    space.origin === undefined && cached?.origin !== undefined
+      ? { ...space, origin: cached.origin }
+      : space,
+  );
   queryClient.setQueryData<Space[]>(SPACE_LIST_KEY, replace);
   queryClient.setQueriesData<Space[]>({ queryKey: [...SPACES_KEY, "session"] }, replace);
   queryClient.setQueryData<SpaceShelf>(SPACE_SHELF_KEY, (shelf) =>
@@ -256,9 +347,11 @@ export function useShowSpaceInSession() {
       handlesActions?: boolean;
     }) => linkSpaceToSession(spaceId, sessionId, shown, { handlesActions }),
     scope: SESSION_SHELF_SCOPE,
-    onSuccess: (spaces, { sessionId }) => {
+    onSuccess: (spaces, { spaceId, sessionId, shown, handlesActions = true }) => {
       queryClient.setQueryData(sessionSpacesKey(sessionId), spaces);
       void queryClient.invalidateQueries({ queryKey: sessionSpaceChoicesKey(sessionId) });
+      // A session shown the space to take its actions may now be the viewer's space session.
+      if (shown && handlesActions) refreshSpaceSession(queryClient, spaceId, sessionId);
     },
   });
 }
@@ -344,6 +437,7 @@ export function useDeleteSpace() {
       queryClient.setQueryData<Space[]>(SPACE_LIST_KEY, without);
       queryClient.setQueriesData<Space[]>({ queryKey: [...SPACES_KEY, "session"] }, without);
       queryClient.removeQueries({ queryKey: spaceKey(spaceId) });
+      dropSpaceFrames(spaceId);
       invalidateSpaces(queryClient);
     },
   });

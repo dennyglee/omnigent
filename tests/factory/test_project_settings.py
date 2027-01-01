@@ -18,9 +18,21 @@ from omnigent.db.db_models import (
     current_workspace_id,
     workspace_scope,
 )
+from omnigent.db.envelope import FACTORY_ENVELOPE_DOMAIN, set_envelope_cipher
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import identity_store, project_settings, redaction, ticket_store
-from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
+from omnigent.factory.helper_limit import (
+    MAX_CONCURRENT_HELPERS_CEILING,
+    MAX_CONCURRENT_HELPERS_SETTING,
+    max_concurrent_helpers,
+)
+from omnigent.factory.identity_store import (
+    EXTRA_REVIEWERS_SETTING,
+    LEAD_IDENTITY_UUID,
+    REVIEWER_CHOICE_OPEN_SETTING,
+    REVIEWER_SETTING,
+    SqlAlchemyProjectIdentityStore,
+)
 from omnigent.factory.project_settings import (
     MAX_BOARD_READERS,
     NON_OWNER_SETTINGS,
@@ -38,7 +50,9 @@ from omnigent.stores.project_store.access import (
     LEVEL_MANAGE,
     LEVEL_READ,
 )
+from omnigent.stores.project_store.factory_seal import clear_opened_settings_cache
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore, encode_config
+from tests.db.test_envelope import _XorCipher
 
 OWNER = "owner@example.com"
 MANAGER = "manager@example.com"
@@ -74,24 +88,32 @@ def _ticket(tickets: SqlAlchemyProjectTicketStore, project_id: str, stage: str) 
     ).id
 
 
-def test_settings_reject_unknown_keys_and_remove_cleared_values(
-    projects: SqlAlchemyProjectStore, settings: SqlAlchemyFactorySettingsStore
-) -> None:
-    """Unknown settings cannot be written, and clearing one preserves the other stored keys."""
-    project_id = uuid.uuid4().hex
-    projects.create(project_id, "Board", OWNER)
-    settings.update(
-        project_id, actor_user_id=OWNER, changes={"enabled": True, "mandate": "Ship it."}
-    )
-    with pytest.raises(OmnigentError) as refused:
-        settings.update(project_id, actor_user_id=OWNER, changes={"unknown_setting": True})
-    assert refused.value.code == ErrorCode.INVALID_INPUT
-    cleared = settings.update(project_id, actor_user_id=OWNER, changes={"mandate": None})
-    assert cleared is not None and factory_settings(cleared.config) == {"enabled": True}
-
-
 def _tickets_in(tickets: SqlAlchemyProjectTicketStore, project_id: str, stage: str) -> list[str]:
     return sorted(ticket.id for ticket in tickets.list_tickets(project_id, stage_id=stage).items)
+
+
+def test_home_space_mismatch_preserves_the_stored_link(
+    projects: SqlAlchemyProjectStore, settings: SqlAlchemyFactorySettingsStore
+) -> None:
+    project_id = uuid.uuid4().hex
+    projects.create(project_id, "Board", OWNER)
+    settings.update(project_id, actor_user_id=OWNER, changes={"enabled": True})
+    settings.update(project_id, actor_user_id=OWNER, changes={"home_space_id": "ops_2"})
+    conflict = None
+    try:
+        settings.update(
+            project_id,
+            actor_user_id=OWNER,
+            changes={"home_space_id": None},
+            expected_home_space_id="overview_1",
+        )
+    except OmnigentError as error:
+        conflict = error
+    stored = projects.get(project_id, user_id=OWNER)
+    assert stored is not None
+    assert factory_settings(stored.config).get("home_space_id") == "ops_2"
+    assert conflict is not None and conflict.code == ErrorCode.CONFLICT
+    assert conflict.details == {"home_space_id": "ops_2"}
 
 
 def test_a_ticket_with_a_full_history_still_moves_when_its_stage_is_removed(
@@ -136,12 +158,11 @@ def test_generic_config_writes_keep_the_factory_namespace(
         user_id=OWNER,
         config={"model": "m2", "factory": {"enabled": False, "mandate": "stale"}},
     )
-    assert replaced is not None and replaced.config == {
-        "model": "m2",
-        "factory": {"enabled": True, "mandate": "M"},
-    }
+    # Turning Factory on first also opens the Lead's one choice of reviewers.
+    stored = {"enabled": True, "mandate": "M", REVIEWER_CHOICE_OPEN_SETTING: True}
+    assert replaced is not None and replaced.config == {"model": "m2", "factory": stored}
     cleared = projects.update(project_id, user_id=OWNER, config={})
-    assert cleared is not None and cleared.config == {"factory": {"enabled": True, "mandate": "M"}}
+    assert cleared is not None and cleared.config == {"factory": stored}
     from concurrent.futures import ThreadPoolExecutor
     from contextvars import copy_context
     from threading import Event
@@ -246,13 +267,20 @@ def test_identity_settings_name_the_projects_identities_and_stay_bounded(
     assert project is not None and project.config["factory"]["retired_roles"] == {role.id: retired}
     refused(ErrorCode.INVALID_INPUT, router_identity=role.id)
 
+    assert identities.identity_exists(project_id, role.id)  # Retirement keeps the row.
+    assert not identities.identity_exists(uuid.uuid4().hex, role.id)
+
     # Deleting an identity drops the settings that name it.
     other = identities.create_identity(project_id, actor_user_id=OWNER, name="Ops")
     settings.update(project_id, actor_user_id=OWNER, changes={"router_identity": other.id})
     for identity_id in (role.id, other.id):
         assert identities.delete_identity(project_id, identity_id, actor_user_id=OWNER)
+        assert not identities.identity_exists(project_id, identity_id)
     stored = projects.get(project_id, user_id=OWNER)
-    assert stored is not None and stored.config["factory"] == {"enabled": True}
+    assert stored is not None and stored.config["factory"] == {
+        "enabled": True,
+        REVIEWER_CHOICE_OPEN_SETTING: True,
+    }
 
 
 def test_a_retired_identity_keeps_its_name_and_slot_and_needs_room_to_be_recorded(
@@ -686,6 +714,25 @@ def test_the_owner_turns_factory_on_and_that_creates_the_lead(
     assert settings.disable_for_cleanup("not-an-id", actor_user_id=OWNER) is None
 
 
+def test_factory_enable_rejects_a_stale_config_snapshot(
+    projects: SqlAlchemyProjectStore, settings: SqlAlchemyFactorySettingsStore
+) -> None:
+    """Factory enable cannot commit after its validated runtime target changes."""
+    project_id = uuid.uuid4().hex
+    snapshot = projects.create(project_id, "Board", OWNER, config={"host_type": "managed"})
+    projects.update(project_id, user_id=OWNER, config={})
+
+    with pytest.raises(OmnigentError) as conflict:
+        settings.update(
+            project_id,
+            actor_user_id=OWNER,
+            changes={"enabled": True},
+            expected_config=snapshot.config,
+        )
+
+    assert conflict.value.code == ErrorCode.CONFLICT
+
+
 def test_writes_change_only_the_keys_they_name(
     projects: SqlAlchemyProjectStore,
     settings: SqlAlchemyFactorySettingsStore,
@@ -693,6 +740,17 @@ def test_writes_change_only_the_keys_they_name(
 ) -> None:
     project_id = uuid.uuid4().hex
     projects.create(project_id, "Board", OWNER)
+    settings.update(
+        project_id, actor_user_id=OWNER, changes={"enabled": True, "mandate": "Ship it."}
+    )
+    with pytest.raises(OmnigentError) as refused:
+        settings.update(project_id, actor_user_id=OWNER, changes={"unknown_setting": True})
+    assert refused.value.code == ErrorCode.INVALID_INPUT
+    cleared = settings.update(project_id, actor_user_id=OWNER, changes={"mandate": None})
+    assert cleared is not None and factory_settings(cleared.config) == {
+        "enabled": True,
+        REVIEWER_CHOICE_OPEN_SETTING: True,
+    }
     # A key only another server knows can't be written here, by anyone.
     for actor in (OWNER, MANAGER):
         with pytest.raises(OmnigentError) as unknown:
@@ -726,6 +784,7 @@ def test_writes_change_only_the_keys_they_name(
     )
     assert edited is not None and factory_settings(edited.config) == {
         "enabled": True,
+        REVIEWER_CHOICE_OPEN_SETTING: True,
         "from_a_newer_server": {"keep": 1},
         "mandate": "Be.",
     }
@@ -745,9 +804,10 @@ def test_writes_change_only_the_keys_they_name(
         (LEVEL_MANAGE, True),
     ],
 )
-def test_mandate_and_router_settings_need_manage_from_anyone_but_the_owner(
+def test_manager_settings_need_manage_from_anyone_but_the_owner(
     projects: SqlAlchemyProjectStore,
     settings: SqlAlchemyFactorySettingsStore,
+    db_uri: str,
     level: int | None,
     allowed: bool,
 ) -> None:
@@ -755,14 +815,34 @@ def test_mandate_and_router_settings_need_manage_from_anyone_but_the_owner(
     projects.create(project_id, "Board", OWNER)
     settings.update(project_id, actor_user_id=OWNER, changes={"enabled": True})
     assert NON_OWNER_SETTINGS == {
+        "work_rules": LEVEL_MANAGE,
         "stages": LEVEL_EDIT,
         "mandate": LEVEL_MANAGE,
         "router_identity": LEVEL_MANAGE,
+        REVIEWER_SETTING: LEVEL_MANAGE,
+        EXTRA_REVIEWERS_SETTING: LEVEL_MANAGE,
+        REVIEWER_CHOICE_OPEN_SETTING: LEVEL_MANAGE,
         "retired_roles": LEVEL_MANAGE,
+        MAX_CONCURRENT_HELPERS_SETTING: LEVEL_MANAGE,
     }
     # No key needs more than MANAGE, so the owner's rights are only the owner-only keys.
     assert set(NON_OWNER_SETTINGS.values()) <= set(GRANTABLE_LEVELS)
-    for change in ({"mandate": "Ship it."}, {"router_identity": LEAD_IDENTITY_UUID}):
+    extra = SqlAlchemyProjectIdentityStore(db_uri).create_identity(
+        project_id, actor_user_id=OWNER, name="Extra reviewer"
+    )
+    for change in (
+        {"mandate": "Ship it."},
+        {"router_identity": LEAD_IDENTITY_UUID},
+        {REVIEWER_SETTING: LEAD_IDENTITY_UUID},
+        {
+            EXTRA_REVIEWERS_SETTING: {
+                "first": LEAD_IDENTITY_UUID,
+                "ids": [extra.id],
+            }
+        },
+        {MAX_CONCURRENT_HELPERS_SETTING: 4},
+        {REVIEWER_CHOICE_OPEN_SETTING: None},
+    ):
         if allowed:
             assert settings.update(
                 project_id, actor_user_id=MANAGER, actor_level=level, changes=change
@@ -797,6 +877,7 @@ def test_mandate_and_router_settings_need_manage_from_anyone_but_the_owner(
         {"board_readers": []},
         {"enabled": True},
         {"review_stage": "review"},
+        {"home_space_id": "overview_1"},
     ):
         with pytest.raises(OmnigentError) as refused:
             settings.update(
@@ -820,10 +901,12 @@ def test_known_settings_are_checked_before_they_are_stored(
             "mandate": "a" * PROJECT_MANDATE_MAX_BYTES,
             "board_readers": [other],
             "review_stage": "code_review",
+            "home_space_id": "overview_1",
         },
     )
     assert accepted is not None and factory_settings(accepted.config)["board_readers"] == [other]
     assert factory_settings(accepted.config)["review_stage"] == "code_review"
+    assert factory_settings(accepted.config)["home_space_id"] == "overview_1"
     for changes in (
         {"enabled": "yes"},
         {"mandate": 7},
@@ -839,6 +922,13 @@ def test_known_settings_are_checked_before_they_are_stored(
         {"stages": default_stages().document()},
         {"review_stage": "Code Review"},
         {"review_stage": ["review"]},
+        {"home_space_id": ""},
+        {"home_space_id": "Bad Space"},
+        {"home_space_id": ["overview_1"]},
+        {MAX_CONCURRENT_HELPERS_SETTING: 0},
+        {MAX_CONCURRENT_HELPERS_SETTING: MAX_CONCURRENT_HELPERS_CEILING + 1},
+        {MAX_CONCURRENT_HELPERS_SETTING: True},
+        {MAX_CONCURRENT_HELPERS_SETTING: "5"},
     ):
         with pytest.raises(OmnigentError) as refused:
             settings.update(project_id, actor_user_id=OWNER, changes=changes)
@@ -847,6 +937,27 @@ def test_known_settings_are_checked_before_they_are_stored(
     assert current is not None and factory_settings(current.config) == factory_settings(
         accepted.config
     )
+
+
+def test_the_helper_limit_is_stored_at_its_bounds_and_null_restores_the_default(
+    projects: SqlAlchemyProjectStore, settings: SqlAlchemyFactorySettingsStore
+) -> None:
+    project_id = uuid.uuid4().hex
+    projects.create(project_id, "Board", OWNER)
+    for limit in (1, MAX_CONCURRENT_HELPERS_CEILING):
+        stored = settings.update(
+            project_id,
+            actor_user_id=OWNER,
+            changes={"enabled": True, MAX_CONCURRENT_HELPERS_SETTING: limit},
+        )
+        assert stored is not None
+        assert max_concurrent_helpers(factory_settings(stored.config)) == limit
+    cleared = settings.update(
+        project_id, actor_user_id=OWNER, changes={MAX_CONCURRENT_HELPERS_SETTING: None}
+    )
+    assert cleared is not None
+    assert MAX_CONCURRENT_HELPERS_SETTING not in factory_settings(cleared.config)
+    assert max_concurrent_helpers(factory_settings(cleared.config)) == 10
 
 
 def test_reviewers_keep_the_first_scalar_and_bind_extras_to_it(
@@ -876,18 +987,17 @@ def test_reviewers_keep_the_first_scalar_and_bind_extras_to_it(
         else:
             assert "extra_reviewer_identities" not in stored
         assert identity_store.reviewer_identities(stored) == tuple(ids)
-    # A person-created role keeps the older server's agent-edit protection even
-    # when that server ignores the extra-reviewer setting.
-    with pytest.raises(OmnigentError) as refused:
-        identities.update_identity(
-            project_id, second, actor_user_id=OWNER, by_agent=True, instructions="Changed"
-        )
-    assert refused.value.code == ErrorCode.FORBIDDEN
     settings.update(
         project_id,
         actor_user_id=OWNER,
         changes={"extra_reviewer_identities": {"first": first, "ids": [second, third]}},
     )
+    # An extra reviewer is protected from agent edits by the setting, whoever created it.
+    with pytest.raises(OmnigentError) as refused:
+        identities.update_identity(
+            project_id, second, actor_user_id=OWNER, by_agent=True, instructions="Changed"
+        )
+    assert refused.value.code == ErrorCode.FORBIDDEN
     identities.delete_identity(project_id, first, actor_user_id=OWNER)
     project = projects.get(project_id, user_id=OWNER)
     assert project is not None
@@ -898,3 +1008,301 @@ def test_reviewers_keep_the_first_scalar_and_bind_extras_to_it(
     project = projects.get(project_id, user_id=OWNER)
     assert project is not None
     assert "extra_reviewer_identities" not in factory_settings(project.config)
+
+
+def test_work_rules_settings_validation_grid(
+    projects: SqlAlchemyProjectStore, settings: SqlAlchemyFactorySettingsStore
+) -> None:
+    from omnigent.factory.work_rules import (
+        OWNER_CONFIRMATION_KEY,
+        TicketKindChange,
+        default_work_rules,
+        project_work_rules,
+        software_template,
+        store_work_rules,
+        validate_work_rules,
+        work_rules_fingerprint,
+    )
+
+    project_id = uuid.uuid4().hex
+    projects.create(project_id, "Rules", OWNER)
+    original = settings.update(project_id, actor_user_id=OWNER, changes={"enabled": True})
+    assert original is not None
+    assert project_work_rules(factory_settings(original.config)) == default_work_rules()
+    assert default_work_rules().document() == {"format": 3, "kinds": [], "approvals": []}
+    template = software_template().document()
+    boundary = [{"id": f"kind_{i}", "name": str(i)} for i in range(32)]
+    assert len(validate_work_rules({**template, "kinds": boundary, "approvals": []}).kinds) == 32
+    for invalid in (
+        {"format": 99},
+        {"kinds": []},
+        {"kinds": [*boundary, boundary[0]], "approvals": []},
+        {"kinds": [{"id": "Feature", "name": "Feature"}], "approvals": []},
+        {"kinds": [{"id": "feature", "name": " "}], "approvals": []},
+        {
+            "kinds": [{"id": "feature", "name": "Feature", "start": {"instructions": "é" * 257}}],
+            "approvals": [],
+        },
+        {
+            "kinds": [{**kind, "start": {"instructions": "x" * 512}} for kind in boundary],
+            "approvals": [],
+        },
+        {
+            "approvals": [
+                {
+                    "id": "approved",
+                    "name": "Review",
+                    "when": [{"no_kind": True, "kinds": ["feature"]}],
+                }
+            ]
+        },
+    ):
+        with pytest.raises(OmnigentError):
+            validate_work_rules({**template, **invalid})
+    with pytest.raises(OmnigentError, match="Reload work rules before saving") as refused:
+        settings.update(project_id, actor_user_id=OWNER, changes={"work_rules": template})
+    assert refused.value.code == ErrorCode.CONFLICT
+    unchanged = projects.get(project_id, user_id=OWNER)
+    assert (
+        unchanged
+        and project_work_rules(factory_settings(unchanged.config)) == default_work_rules()
+    )
+    saved = settings.update(
+        project_id,
+        actor_user_id=OWNER,
+        changes={"work_rules": template},
+        expected_config='"' + work_rules_fingerprint({}) + '"',
+    )
+    assert saved and project_work_rules(factory_settings(saved.config)) == software_template()
+    for stage_id in ("missing", "done"):
+        invalid_stage = {
+            **template,
+            "approvals": [
+                {
+                    "id": "approved",
+                    "name": "Review",
+                    "when": [{"stages": [stage_id]}],
+                }
+            ],
+        }
+        with pytest.raises(OmnigentError, match="non-end stages"):
+            store_work_rules({}, invalid_stage)
+    stored = {"work_rules": template}
+    with pytest.raises(OmnigentError, match="Product approval"):
+        store_work_rules(stored, TicketKindChange(action="remove", value="feature"))
+    store_work_rules(stored, TicketKindChange(action="remove", value="bug"))
+    assert len(stored["work_rules"]["kinds"]) == 8
+    # A Manager's first kind edit must preserve saved restrictions as explicit rules.
+    from omnigent.factory.signoffs import pending_sign_offs
+
+    saved_profiles = []
+    for kind in template["kinds"]:
+        key = kind["id"]
+        saved_profiles.append(
+            {
+                **kind,
+                "land": {
+                    "owner": {"allowed": True, "requires": ["approved"]},
+                    "non_owner": {
+                        "allowed": key in ("feature", "fix", "perf", "ux"),
+                        "requires": ["approved", "product-ok"]
+                        if key == "feature"
+                        else ["approved"],
+                    },
+                },
+            }
+        )
+    saved_profiles.append(
+        {
+            "id": "brief",
+            "name": "Brief",
+            "land": {"owner": {"allowed": True, "requires": ["approved"]}, "non_owner": None},
+        }
+    )
+    configured = {"work_rules": {"format": 1, "kinds": saved_profiles}}
+    before = project_work_rules(configured).document()
+    assert before
+    store_work_rules(configured, TicketKindChange(action="add", value="Memo"), owner=False)
+    assert configured["work_rules"]["approvals"] == before["approvals"]
+    for key in ("bug", "brief"):
+        assert pending_sign_offs(
+            [{"key": "kind", "value": key}],
+            requested_by=MANAGER,
+            owner=OWNER,
+            stage_id="open",
+            settings=configured,
+        ) == ["owner-ok"]
+    configured = {"work_rules": {"format": 1, "kinds": saved_profiles}, "work_rules_approvals": []}
+    explicit = project_work_rules(configured).document()
+    assert explicit and explicit["approvals"][0]["id"]
+    store_work_rules(configured, TicketKindChange(action="add", value="Memo"), owner=False)
+    assert configured["work_rules"]["approvals"] == explicit["approvals"]
+    # A full saved list still has room for the converted owner requirement.
+    full = [
+        {
+            "key": f"{index:032x}",
+            "name": f"Review {index}" if index else "Project owner confirmation",
+            "required": True,
+            "when": [{}],
+        }
+        for index in range(20)
+    ]
+    configured = {
+        "work_rules": {"format": 1, "kinds": saved_profiles},
+        "work_rules_approvals": full,
+    }
+    converted = project_work_rules(configured).document()
+    assert converted
+    assert [rule["id"] for rule in converted["approvals"][:-1]] == [rule["key"] for rule in full]
+    confirmation = converted["approvals"][-1]
+    assert confirmation["id"]
+    assert "bug" in confirmation["when"][0]["kinds"]
+    store_work_rules(configured, TicketKindChange(action="add", value="Memo"), owner=False)
+    assert configured["work_rules"]["approvals"] == converted["approvals"]
+    with pytest.raises(OmnigentError):
+        validate_work_rules(
+            {
+                **template,
+                "approvals": [
+                    {"id": rule["key"], "name": rule["name"], "when": rule["when"]}
+                    for rule in full
+                ]
+                + [{"id": "approved", "name": "Extra", "when": [{}]}],
+            }
+        )
+    # New owner restrictions stay separate when merging would overflow the registry.
+    for index, rule in enumerate(full):
+        rule.update(name=f"{index}" + "é" * 77, required=True)
+    full[0]["key"] = "owner-ok"
+    for rule in full[1:3]:
+        rule["when"] = [{} for _ in range(8)]
+    configured = {
+        "work_rules": {"format": 1, "kinds": saved_profiles},
+        "work_rules_approvals": full,
+    }
+    store_work_rules(configured, TicketKindChange(action="add", value="Memo"), owner=False)
+    approvals = configured["work_rules"]["approvals"]
+    assert approvals[0]["id"] == "owner-ok" and len(approvals[0]["when"]) == 1
+    assert len(approvals) == 21 and approvals[-1]["id"] == OWNER_CONFIRMATION_KEY
+    assert "bug" in approvals[-1]["when"][0]["kinds"]
+    # A saved registry must not lose explicit decisions or acquire fresh defaults.
+    previous = {
+        "work_rules": {
+            "format": 1,
+            "kinds": [
+                {
+                    "id": "feature",
+                    "name": "Feature",
+                    "file_by": "owner",
+                    "land": {
+                        "owner": {"allowed": True, "requires": ["approved"]},
+                        "non_owner": {"allowed": True, "requires": ["approved", "product-ok"]},
+                    },
+                }
+            ],
+        }
+    }
+    assert project_work_rules(previous).document() == {**template, "kinds": template["kinds"][:1]}
+    previous["work_rules_approvals"] = []
+    assert project_work_rules(previous).document() == {
+        **template,
+        "kinds": template["kinds"][:1],
+        "approvals": [],
+    }
+    previous["work_rules"]["kinds"].extend(
+        [
+            {"id": "removed", "name": "Removed kind"},
+            {"id": "brief", "name": "feature", "land": previous["work_rules"]["kinds"][0]["land"]},
+        ]
+    )
+    previous["work_rules_retired_kinds"] = ["removed"]
+    previous["work_rules_approvals"] = [
+        {
+            "key": "product-ok",
+            "name": "Product",
+            "required": True,
+            "when": [{"kinds": ["removed"]}],
+        }
+    ]
+    reopened = project_work_rules(previous).document()
+    assert reopened and not reopened["approvals"]
+    assert [item["id"] for item in reopened["kinds"]] == ["feature", "brief"]
+    store_work_rules(previous, reopened)
+    assert project_work_rules(previous).document() == reopened
+    assert project_work_rules({"work_rules": {"format": 99}}).error
+
+
+class _CountingCipher(_XorCipher):
+    """The test cipher, counting its decrypt calls."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.decrypts = 0
+
+    def decrypt(self, metadata: dict[str, str], ciphertext: bytes) -> bytes:
+        self.decrypts += 1
+        return super().decrypt(metadata, ciphertext)
+
+
+def test_a_cached_open_is_not_served_to_another_workspace(
+    projects: SqlAlchemyProjectStore, settings: SqlAlchemyFactorySettingsStore
+) -> None:
+    """Two workspaces hold byte-identical sealed settings; B opens its own, not A's cached copy."""
+    cipher = _CountingCipher()
+    set_envelope_cipher(cipher, domain=FACTORY_ENVELOPE_DOMAIN)
+    try:
+        mandate = "Identical sealed bytes in both workspaces."
+        in_a, in_b = uuid.uuid4().hex, uuid.uuid4().hex
+        with workspace_scope(1):
+            projects.create(in_a, "Board", OWNER)
+            settings.update(
+                in_a, actor_user_id=OWNER, changes={"enabled": True, "mandate": mandate}
+            )
+        with workspace_scope(2):
+            projects.create(in_b, "Board", OWNER)
+            settings.update(
+                in_b, actor_user_id=OWNER, changes={"enabled": True, "mandate": mandate}
+            )
+        with workspace_scope(1):
+            sealed_in_a = projects.get(in_a, user_id=OWNER).config["factory"]
+        with workspace_scope(2):
+            sealed_in_b = projects.get(in_b, user_id=OWNER).config["factory"]
+        assert sealed_in_a["sealed_settings"] == sealed_in_b["sealed_settings"]
+        clear_opened_settings_cache()
+        with workspace_scope(1):
+            project = projects.get(in_a, user_id=OWNER)
+            assert project is not None and factory_settings(project.config)["mandate"] == mandate
+        assert cipher.decrypts == 1
+        with workspace_scope(2):
+            project = projects.get(in_b, user_id=OWNER)
+            assert project is not None and factory_settings(project.config)["mandate"] == mandate
+        assert cipher.decrypts == 2
+    finally:
+        set_envelope_cipher(None, domain=FACTORY_ENVELOPE_DOMAIN)
+        clear_opened_settings_cache()
+
+
+def test_a_same_workspace_read_of_opened_settings_makes_no_key_call(
+    projects: SqlAlchemyProjectStore, settings: SqlAlchemyFactorySettingsStore
+) -> None:
+    """Within one workspace, a second read of the same sealed settings is served from the cache."""
+    cipher = _CountingCipher()
+    set_envelope_cipher(cipher, domain=FACTORY_ENVELOPE_DOMAIN)
+    try:
+        project_id = uuid.uuid4().hex
+        with workspace_scope(1):
+            projects.create(project_id, "Board", OWNER)
+            settings.update(
+                project_id,
+                actor_user_id=OWNER,
+                changes={"enabled": True, "mandate": "Warm reads stay local."},
+            )
+            clear_opened_settings_cache()
+            for _ in range(2):
+                project = projects.get(project_id, user_id=OWNER)
+                assert project is not None
+                assert factory_settings(project.config)["mandate"] == "Warm reads stay local."
+        assert cipher.decrypts == 1
+    finally:
+        set_envelope_cipher(None, domain=FACTORY_ENVELOPE_DOMAIN)
+        clear_opened_settings_cache()
